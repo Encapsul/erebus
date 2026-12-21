@@ -68,10 +68,16 @@ impl AsRef<[u8]> for PayloadBuf {
 /// An active read-only file mapping; unmapped exactly once on drop.
 #[cfg(unix)]
 pub struct MappedRange {
-    /// Base address returned by a successful `mmap`; never null (`MAP_FAILED`
-    /// is checked at creation) and never reallocated while this value lives.
+    /// Mapping base plus the sub-page delta: `mmap` needs a page-aligned
+    /// offset, so the requested offset is rounded down and `ptr` skips the
+    /// leading bytes of the first page.
     ptr: *mut u8,
     len: usize,
+    /// Base address returned by a successful `mmap` — what `munmap` requires
+    /// (not `ptr`); never null, `MAP_FAILED` is checked at creation.
+    map_base: *mut core::ffi::c_void,
+    /// Length passed to `mmap`: `len` plus the sub-page delta.
+    map_len: usize,
     /// Keeps the fd backing the mapping open for the mapping's lifetime;
     /// closing it would be harmless for an existing map, but holding it makes
     /// that invariant local and obvious instead of implicit in the caller.
@@ -108,9 +114,9 @@ impl Deref for MappedRange {
 impl Drop for MappedRange {
     #[cfg(unix)]
     fn drop(&mut self) {
-        // SAFETY: paired with the successful `mmap` in `try_mmap`; same ptr
+        // SAFETY: paired with the successful `mmap` in `try_mmap`; same base
         // and length, called exactly once because `MappedRange` is not Clone.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        unsafe { libc::munmap(self.map_base, self.map_len) };
     }
 
     #[cfg(windows)]
@@ -127,6 +133,17 @@ impl Drop for MappedRange {
 
 /// Reads `[offset, offset+len)` from `file`, preferring an mmap window.
 pub fn read_payload(file: &File, offset: u64, len: usize) -> io::Result<PayloadBuf> {
+    // The range comes from the untrusted footer: reject it before allocating
+    // or mapping, like `format::read_at` does.
+    let end = offset
+        .checked_add(len as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "payload range overflows"))?;
+    if end > file.metadata()?.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "payload range exceeds file size",
+        ));
+    }
     if len == 0 || disabled_by_env() {
         return heap_read(file, offset, len);
     }
@@ -150,30 +167,48 @@ fn heap_read(file: &File, offset: u64, len: usize) -> io::Result<PayloadBuf> {
 
 #[cfg(unix)]
 fn try_mmap(file: &File, offset: u64, len: usize) -> io::Result<Option<MappedRange>> {
-    if offset > libc::off_t::MAX as u64 {
+    // SAFETY: `sysconf` has no preconditions; it only reads a system value.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let Ok(page) = u64::try_from(page) else {
+        return Ok(None);
+    };
+    if !page.is_power_of_two() {
+        return Ok(None);
+    }
+    let aligned = offset & !(page - 1);
+    let delta = (offset - aligned) as usize;
+    let Some(map_len) = len.checked_add(delta) else {
+        return Ok(None);
+    };
+    if aligned > libc::off_t::MAX as u64 {
         return Ok(None);
     }
     let owned = file.try_clone()?;
-    // SAFETY: `fd` is a valid open file descriptor; `len > 0` is guaranteed by
-    // the caller; `PROT_READ | MAP_PRIVATE` cannot fault on write attempts and
-    // never modifies the file. A failed syscall returns MAP_FAILED, which we
-    // handle explicitly rather than treating as a valid base address.
+    // SAFETY: `fd` is a valid open file descriptor; `aligned` is a multiple of
+    // the page size and `map_len > 0` (the caller guarantees `len > 0`);
+    // `read_payload` checked `offset + len` against the file length, so the
+    // whole window is backed by the file. `PROT_READ | MAP_PRIVATE` never
+    // modifies the file. A failed syscall returns MAP_FAILED, handled below.
     let map = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            len,
+            map_len,
             libc::PROT_READ,
             libc::MAP_PRIVATE,
             file.as_raw_fd(),
-            offset as libc::off_t,
+            aligned as libc::off_t,
         )
     };
     if map == libc::MAP_FAILED {
         return Ok(None);
     }
     Ok(Some(MappedRange {
-        ptr: map.cast::<u8>(),
+        // SAFETY: `delta < page <= map_len`, so the adjusted pointer stays
+        // inside the mapped window of `map_len` bytes.
+        ptr: unsafe { map.cast::<u8>().add(delta) },
         len,
+        map_base: map,
+        map_len,
         _file: owned,
     }))
 }
@@ -308,5 +343,36 @@ mod tests {
             std::env::remove_var("ERE_NO_MMAP");
             assert_eq!(&m[..], &h[..], "offset {offset}");
         }
+    }
+
+    /// Real artifacts put the payload right after the stub, which is never
+    /// page-aligned: those offsets must still take the mapped path.
+    #[cfg(unix)]
+    #[test]
+    fn unaligned_offsets_are_mapped_on_unix() {
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 249) as u8).collect();
+        let dir = temp_file(&payload);
+        let f = File::open(dir.path().join("bin")).unwrap();
+        for offset in [1u64, 4097, 65_537, 123_457] {
+            let m = read_payload(&f, offset, 10_000).unwrap();
+            assert!(matches!(m, PayloadBuf::Mapped(_)), "offset {offset}");
+            let start = offset as usize;
+            assert_eq!(&m[..], &payload[start..start + 10_000], "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn range_past_end_of_file_is_rejected() {
+        let dir = temp_file(b"0123456789");
+        let f = File::open(dir.path().join("bin")).unwrap();
+        assert!(read_payload(&f, 4, 7).is_err());
+        assert!(read_payload(&f, u64::MAX, 2).is_err());
+        std::env::set_var("ERE_NO_MMAP", "1");
+        let heap = read_payload(&f, 4, usize::MAX / 2);
+        std::env::remove_var("ERE_NO_MMAP");
+        assert!(
+            heap.is_err(),
+            "heap path must not allocate an untrusted length"
+        );
     }
 }
