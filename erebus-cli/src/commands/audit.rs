@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Args;
 use ed25519_dalek::{Signer, SigningKey};
-use erebus_core::attest::Attestation;
+use erebus_core::attest::{flag_names, Attestation};
 use erebus_core::audit::{aggregate_attestations, file_hash, generate_sbom, AuditReport};
 use erebus_core::format::{Footer, FLAG_SIGNED};
 use erebus_core::paths::{default_key_dir, trusted_keys_dir};
@@ -91,12 +91,7 @@ pub fn run(args: AuditArgs) -> Result<()> {
     let attestations = load_attestations_from_dir(&attest_dir)?;
     let attestation_chain = aggregate_attestations(&attestations);
 
-    // Integrity
-    let integrity = erebus_core::audit::IntegrityInfo {
-        payload_sha256: footer.sha256_hex(),
-        signed: footer.flags & FLAG_SIGNED != 0,
-        sisr_enabled: true,
-    };
+    let integrity = integrity_info(&footer);
 
     // Build unsigned report
     let mut report = AuditReport {
@@ -209,21 +204,14 @@ fn verify_report(args: &AuditArgs) -> Result<()> {
     Ok(())
 }
 
-fn flag_names(flags: u8) -> Vec<String> {
-    let mut names = Vec::new();
-    if flags & 0x01 != 0 {
-        names.push("signed".to_string());
+/// Integrity facts for the signed report, read from the footer so the report
+/// never claims a protection the artifact does not carry.
+fn integrity_info(footer: &Footer) -> erebus_core::audit::IntegrityInfo {
+    erebus_core::audit::IntegrityInfo {
+        payload_sha256: footer.sha256_hex(),
+        signed: footer.flags & FLAG_SIGNED != 0,
+        sisr_enabled: footer.has_sisr(),
     }
-    if flags & 0x02 != 0 {
-        names.push("encrypted".to_string());
-    }
-    if flags & 0x04 != 0 {
-        names.push("gui".to_string());
-    }
-    if flags & 0x08 != 0 {
-        names.push("sisr".to_string());
-    }
-    names
 }
 
 fn load_attestations_from_dir(dir: &std::path::Path) -> Result<Vec<Attestation>> {
@@ -288,4 +276,43 @@ fn load_trusted_keys(dir: &PathBuf) -> Result<Vec<(PathBuf, ed25519_dalek::Verif
         }
     }
     Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erebus_core::format::FLAG_SISR;
+
+    fn footer_with_flags(flags: u8) -> Footer {
+        Footer {
+            format_version: 3,
+            arch: 1,
+            flags,
+            payload_offset: 0,
+            payload_csize: 0,
+            payload_usize: 0,
+            payload_sha256: [0u8; 32],
+            meta_offset: 0,
+            meta_size: 0,
+            sig_offset: 0,
+        }
+    }
+
+    #[test]
+    fn integrity_reports_sisr_only_when_the_footer_flag_is_set() {
+        assert!(!integrity_info(&footer_with_flags(0)).sisr_enabled);
+        assert!(!integrity_info(&footer_with_flags(FLAG_SIGNED)).sisr_enabled);
+        assert!(integrity_info(&footer_with_flags(FLAG_SISR)).sisr_enabled);
+    }
+
+    #[test]
+    fn flag_names_match_the_footer_constants() {
+        assert_eq!(flag_names(FLAG_SISR), vec!["sisr".to_string()]);
+    }
+
+    #[test]
+    fn integrity_reports_signed_from_the_footer_flag() {
+        assert!(!integrity_info(&footer_with_flags(FLAG_SISR)).signed);
+        assert!(integrity_info(&footer_with_flags(FLAG_SIGNED)).signed);
+    }
 }
